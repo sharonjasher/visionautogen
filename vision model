@@ -1,0 +1,80 @@
+# vision_agent_inline.py
+import os, base64, requests
+from dotenv import load_dotenv
+from openai import OpenAI
+
+from autogen_agentchat.agents import AssistantAgent
+from autogen_ext.models.openai import OpenAIChatCompletionClient
+from autogen_core.tools import FunctionTool  # v0.7.x
+
+load_dotenv()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    raise RuntimeError("Missing OPENAI_API_KEY in .env")
+
+# --- helper: fetch URL -> data: URI (base64) ---
+def url_to_data_uri(url: str, timeout: int = 30) -> str:
+    r = requests.get(url, timeout=timeout, stream=True)
+    r.raise_for_status()
+    content_type = r.headers.get("Content-Type", "image/jpeg")
+    b64 = base64.b64encode(r.content).decode("utf-8")
+    return f"data:{content_type};base64,{b64}"
+
+# --- tool: describe image with GPT-4o using data: URI ---
+def describe_image(image_url: str, instruction: str = None, model: str = "gpt-4o", temperature: float = 0.2) -> str:
+    """
+    Analyze an image at a URL (or data: URI). If URL is http(s), it will be inlined as base64.
+    Returns Markdown (bullets + short captions).
+    """
+    client = OpenAI(api_key=OPENAI_API_KEY)
+
+    # Inline remote images to avoid OpenAI fetching timeouts
+    url_or_data = image_url
+    if image_url.startswith("http"):
+        url_or_data = url_to_data_uri(image_url)
+
+    instruction = instruction or (
+        "Describe the image briefly, list a few key objects/colors, and give 3 short caption ideas. "
+        "Use concise Markdown bullets."
+    )
+
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": instruction},
+            {"type": "image_url", "image_url": {"url": url_or_data, "detail": "high"}},
+        ],
+    }]
+    resp = client.chat.completions.create(model=model, messages=messages, temperature=temperature)
+    return resp.choices[0].message.content.strip()
+
+vision_tool = FunctionTool(
+    describe_image,
+    name="describe_image",
+    description="Analyze an image using GPT-4o vision. Accepts http(s) URL or data: URI and returns Markdown."
+)
+
+async def main():
+    model_client = OpenAIChatCompletionClient(model="gpt-4o-mini", api_key=OPENAI_API_KEY)
+
+    assistant = AssistantAgent(
+        name="VisionMate",
+        model_client=model_client,
+        description="Multimodal assistant that can analyze images.",
+        system_message=(
+            "When the user provides an image URL, call describe_image(image_url, instruction?, model?, temperature?). "
+            "Return the tool output as-is (already formatted in Markdown)."
+        ),
+        tools=[vision_tool],
+    )
+
+    # Your test URL (this used to timeout when fetched by OpenAI directly)
+    img = "https://picsum.photos/seed/picsum/200/300"
+
+    task = f"Use describe_image on this image URL: {img}. Keep it crisp with bullets and a short captions section."
+    result = await assistant.run(task=task)
+    print(result.messages[-1].content)
+
+if __name__ == "__main__":
+    import asyncio
+    asyncio.run(main())
